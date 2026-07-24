@@ -189,6 +189,16 @@ PRODUTOS_POR_COMPLEXO: dict[str, list[str]] = {
 BASE_URL = "https://api-comexstat.mdic.gov.br"
 GENERAL_ENDPOINT = f"{BASE_URL}/general"
 
+# O MDIC publica o dado consolidado só uma vez por mês (até o 5º dia útil
+# do mês seguinte - calendário oficial em balanca.economia.gov.br/balanca/
+# cronograma), não em tempo real. Um cache de poucas horas força buscar de
+# novo o mesmo dado várias vezes ao dia sem necessidade. 4 dias é um meio
+# termo seguro: reduz bastante a espera no dia a dia, e ainda pega uma
+# divulicação nova dentro de poucos dias dela sair. Ajuste este número se
+# quiser cache mais longo ou mais curto.
+CACHE_TTL_SECONDS = 60 * 60 * 24 * 4  # 4 dias
+CACHE_TTL_DIAS_TEXTO = "4 dias"
+
 
 # =====================================================================
 # 3. CAMADA DE DADOS (busca, cache, normalizacao)
@@ -256,7 +266,7 @@ def normalizar_resposta_api(registros: list[dict]) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=21600, show_spinner=False)  # cache de 6h, por (flow, ano)
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)  # cache de 4 dias, por (flow, ano) - ver CACHE_TTL_SECONDS
 def _buscar_dados_ano(flow: str, ano: int) -> pd.DataFrame:
     """
     Busca os dados de UM ano (12 meses, ou os meses já publicados) para
@@ -472,6 +482,28 @@ def interpretar_hhi(hhi: Optional[float]) -> str:
     if hhi < 2500:
         return "concentração moderada"
     return "alta concentração"
+
+
+def tabela_participacao_mercado(df_produto: pd.DataFrame, coluna_grupo: str, ano: int, mes_corte: int,
+                                 ano_anterior: Optional[int] = None) -> pd.DataFrame:
+    """
+    Monta a tabela de participação de cada país/estado no total do período
+    (YTD, até mes_corte): valor absoluto, participação % e, se houver ano
+    de comparação, a variação em pontos percentuais de participação.
+    """
+    sub = df_produto[(df_produto["year"] == ano) & (df_produto["monthNumber"] <= mes_corte)]
+    valores = sub.groupby(coluna_grupo)["valor_metrica"].sum().sort_values(ascending=False)
+    participacao = calcular_participacao(sub, coluna_grupo)
+    tabela = pd.DataFrame({"valor": valores, "participacao_pct": participacao.reindex(valores.index)})
+
+    if ano_anterior is not None:
+        sub_ant = df_produto[(df_produto["year"] == ano_anterior) & (df_produto["monthNumber"] <= mes_corte)]
+        participacao_ant = calcular_participacao(sub_ant, coluna_grupo)
+        tabela["participacao_pct_anterior"] = participacao_ant.reindex(tabela.index)
+        tabela["variacao_pp"] = tabela["participacao_pct"] - tabela["participacao_pct_anterior"]
+
+    tabela["participacao_acumulada_pct"] = tabela["participacao_pct"].cumsum()
+    return tabela
 
 
 def calcular_media_historica_mensal(df: pd.DataFrame, anos_base: list[int], mes_corte: Optional[int] = None,
@@ -774,7 +806,17 @@ def grafico_acumulado(df_produto: pd.DataFrame, anos_selecionados: list[int], an
 
 
 def grafico_ranking_multi_ano(df_produto: pd.DataFrame, coluna_grupo: str, anos_selecionados: list[int],
-                               top_n: int, titulo: str, config: ConfigMetrica, produto_label: str) -> go.Figure:
+                               top_n: int, titulo: str, config: ConfigMetrica, produto_label: str,
+                               mes_corte: Optional[int] = None) -> go.Figure:
+    """
+    Se mes_corte for informado, cada ano é truncado nos mesmos meses
+    (1..mes_corte) antes de somar - garante comparação justa entre um ano
+    completo e um ano ainda em andamento (mesmo princípio do YTD usado na
+    Visão Geral).
+    """
+    if mes_corte is not None:
+        df_produto = df_produto[df_produto["monthNumber"] <= mes_corte]
+
     anos_ordenados = sorted(anos_selecionados)
     cores = cores_para_anos(anos_ordenados)
     ano_ref = anos_ordenados[-1]
@@ -796,8 +838,9 @@ def grafico_ranking_multi_ano(df_produto: pd.DataFrame, coluna_grupo: str, anos_
         fig.add_trace(go.Bar(x=sub.index, y=sub.values, name=str(ano), marker_color=cores[ano]))
 
     fig.update_layout(barmode="group", xaxis=dict(tickangle=-40))
+    sufixo_periodo = f"acumulado até {MESES_PT[mes_corte - 1]}" if mes_corte is not None else f"top {top_n} em {ano_ref}"
     _layout_com_legenda_abaixo(
-        fig, _titulo_com_produto(f"{titulo} — top {top_n} em {ano_ref} ({config.titulo_eixo})", produto_label), config,
+        fig, _titulo_com_produto(f"{titulo} — {sufixo_periodo} ({config.titulo_eixo})", produto_label), config,
     )
     return fig
 
@@ -941,11 +984,17 @@ st.markdown("""
 FILTER_KEYS = ["flt_fluxo", "flt_complexo", "flt_produto", "flt_anos", "flt_metrica",
                "flt_taxa_cambio", "flt_pais", "flt_estado", "flt_topn", "flt_apresentacao"]
 
-col_limpar, _ = st.columns([1, 6])
+col_limpar, col_atualizar, _ = st.columns([1, 1.3, 5])
 with col_limpar:
     if st.button("🔄 Limpar filtros"):
         for k in FILTER_KEYS:
             st.session_state.pop(k, None)
+        st.rerun()
+with col_atualizar:
+    if st.button("📡 Forçar atualização dos dados", help=f"Ignora o cache de {CACHE_TTL_DIAS_TEXTO} e busca de novo no Comex Stat agora."):
+        st.cache_data.clear()
+        st.session_state.pop("df_historico_export", None)
+        st.session_state.pop("df_historico_import", None)
         st.rerun()
 
 # --- Filtros ---
@@ -1223,6 +1272,51 @@ with tab3:
         else:
             st.warning("Sem detalhamento por estado nesta consulta.")
 
+    st.markdown(f"**Ranking acumulado (YTD) — comparação justa, mesmos meses em todos os anos, até {MESES_PT[mes_corte-1]}**")
+    rc3, rc4 = st.columns(2)
+    with rc3:
+        if df_produto_f["country"].notna().any():
+            renderizar_grafico(
+                grafico_ranking_multi_ano(df_produto_f, "country", anos, top_n, f"Ranking por {rotulos.pais_label.lower()}",
+                                           config_metrica, produto_label, mes_corte=mes_corte),
+                f"agrobasis_{flow}_{produto_label}_paises_ytd_{ano_recente}", 460, modo_apresentacao,
+            )
+    with rc4:
+        if df_produto_f["state"].notna().any():
+            renderizar_grafico(
+                grafico_ranking_multi_ano(df_produto_f, "state", anos, top_n, f"Ranking por {rotulos.estado_label.lower()}",
+                                           config_metrica, produto_label, mes_corte=mes_corte),
+                f"agrobasis_{flow}_{produto_label}_estados_ytd_{ano_recente}", 460, modo_apresentacao,
+            )
+
+    st.markdown(f"**Participação de mercado — {rotulos.pais_label.lower()}, {ano_recente} até {MESES_PT[mes_corte-1]}**")
+    if df_produto_f["country"].notna().any():
+        tab_paises = tabela_participacao_mercado(df_produto_f, "country", ano_recente, mes_corte, ano_anterior=ano_comparacao)
+        colunas_exibir_part = {"valor": config_metrica.titulo_eixo, "participacao_pct": "Participação %",
+                                "participacao_acumulada_pct": "Acumulado %"}
+        if "variacao_pp" in tab_paises.columns:
+            colunas_exibir_part["variacao_pp"] = f"Var. p.p. vs {ano_comparacao}"
+        tab_exibir = tab_paises[list(colunas_exibir_part.keys())].rename(columns=colunas_exibir_part).head(top_n)
+        formato_part = {v: (lambda x: formatar_numero_br(x, 0)) if v == config_metrica.titulo_eixo
+                         else (lambda x: formatar_percentual(x) if not v.startswith("Var") else formatar_pontos_percentuais(x))
+                         for v in tab_exibir.columns}
+        st.dataframe(tab_exibir.style.format(formato_part), width="stretch")
+
+        participacao_completa = calcular_participacao(
+            df_produto_f[(df_produto_f["year"] == ano_recente) & (df_produto_f["monthNumber"] <= mes_corte)], "country"
+        )
+        hhi = calcular_hhi(participacao_completa)
+        top3 = participacao_completa.head(3).sum() if not participacao_completa.empty else None
+        top5 = participacao_completa.head(5).sum() if not participacao_completa.empty else None
+        hc1, hc2, hc3 = st.columns(3)
+        _kpi_card(hc1, "Concentração (HHI)", formatar_numero_br(hhi, 0) if hhi else "—", interpretar_hhi(hhi))
+        _kpi_card(hc2, "Top 3 países", formatar_percentual(top3) if top3 is not None else "—", "do total do período")
+        _kpi_card(hc3, "Top 5 países", formatar_percentual(top5) if top5 is not None else "—", "do total do período")
+        st.caption("HHI = soma dos quadrados das participações % (0-10000). Abaixo de 1500: baixa concentração. "
+                   "1500-2500: moderada. Acima de 2500: alta. Ver aba Metodologia.")
+    else:
+        st.warning("Sem detalhamento por país nesta consulta.")
+
     st.markdown("**Principais rotas (estado × país), período selecionado**")
     if df_produto_f["state"].notna().any() and df_produto_f["country"].notna().any():
         rotas = (
@@ -1397,11 +1491,11 @@ with tab6:
 <div class="metodologia-item"><b>Z-score:</b> (valor do mês − média histórica do mês) ÷ desvio-padrão histórico do mês. Não calculado com menos de 3 anos de amostra.</div>
 <div class="metodologia-item"><b>HHI:</b> soma dos quadrados das participações percentuais de mercado (0–10000). Abaixo de 1500: baixa concentração. Entre 1500 e 2500: moderada. Acima de 2500: alta.</div>
 <div class="metodologia-item"><b>Revisões:</b> os dados do Comex Stat podem sofrer revisão pelo MDIC após a publicação inicial.</div>
-<div class="metodologia-item"><b>Cache:</b> consultas armazenadas em cache por até 6 horas nesta aplicação — isso não significa que a fonte publique novos dados nesse intervalo.</div>
+<div class="metodologia-item"><b>Cache:</b> consultas armazenadas em cache por até {CACHE_TTL_DIAS_TEXTO} nesta aplicação. O MDIC publica o dado consolidado uma vez por mês (calendário oficial em balanca.economia.gov.br/balanca/cronograma) — um cache mais longo evita buscar de novo o mesmo dado várias vezes por dia sem necessidade, sem perder atualização relevante.</div>
 """, unsafe_allow_html=True)
 
 st.markdown(f"""
 <div style="text-align:right; font-family:'Sora',Arial,sans-serif; font-size:11px; color:#9a9a9a; margin-top:12px;">
-  Fonte: Comex Stat / MDIC · Elaboração: AgroBasis · Consulta armazenada em cache por até seis horas
+  Fonte: Comex Stat / MDIC · Elaboração: AgroBasis · Consulta armazenada em cache por até {CACHE_TTL_DIAS_TEXTO}
 </div>
 """, unsafe_allow_html=True)
